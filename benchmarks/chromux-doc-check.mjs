@@ -332,6 +332,20 @@ assertContains(checks, 'visual topic OOPIF crash cleanup', docs.visualTopic, '`l
   assertContains(checks, 'work skill profile prune', docs.workSkill, 'chromux profile prune');
 }
 
+// Per-profile identity: the Dock name / frame color opt-in must stay documented
+// wherever the profile surface is described, including its keychain and
+// LaunchServices costs.
+{
+  assertContains(checks, 'help profile identity verb', docs.help, 'chromux profile identity');
+  assertContains(checks, 'readme profile identity verb', docs.readme, 'chromux profile identity');
+  assertContains(checks, 'readme profile identity modes', docs.readme, 'chromux profile identity full');
+  assertContains(checks, 'readme profile identity keychain caveat', docs.readme, 'Chrome Safe Storage');
+  assertContains(checks, 'readme profile identity env', docs.readme, 'CHROMUX_PROFILE_IDENTITY');
+  assertContains(checks, 'chromux skill profile identity', docs.chromuxSkill, 'chromux profile identity');
+  assertContains(checks, 'readme profile identity icon', docs.readme, 'badged top-right with a `cx` disc');
+  assertContains(checks, 'readme profile identity app label', docs.readme, 'cx(<profile>)');
+}
+
 {
   const pkg = JSON.parse(read('package.json'));
   const ok = !pkg.dependencies;

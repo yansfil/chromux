@@ -254,7 +254,14 @@ always work.
 ```bash
 chromux profile list     # known profiles, last use, disk usage
 chromux profile prune    # idle profiles worth deleting (add --yes to delete)
+chromux profile identity # per-profile Dock name and frame color: off|browser|full
 ```
+
+`profile identity` is a display setting, not a browser capability: `browser`
+colors each profile's Chrome frame, `full` also gives headed profiles their own
+Dock and Cmd-Tab name. It changes nothing an agent can observe through CDP, so
+only reach for it when the user asks to tell profiles apart on screen. Changing
+it is the user's call, and it applies on the profile's next start.
 
 ## Live Mode: The User's Real Chrome
 

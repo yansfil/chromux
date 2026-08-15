@@ -1008,6 +1008,372 @@ function findFfmpeg(cfg = {}, platform = process.platform, env = process.env) {
   return null;
 }
 
+// ============================================================
+// Per-profile identity (Dock/app-switcher name, in-browser theme)
+// ============================================================
+//
+// Every profile runs the same Chrome binary out of the same .app, so macOS
+// labels them all "Google Chrome" in the Dock and Cmd-Tab, and Chrome paints
+// every window identically. Nothing on the Chrome command line changes either:
+// the Dock name comes from the bundle's Info.plist, and the frame color comes
+// from the user-data-dir. So each is fixed at its own source.
+//
+//   browser — write the profile name and a name-derived frame color into the
+//             user-data-dir before launch. No re-signing, no LaunchServices
+//             registration; the color is the always-visible in-window signal
+//             (Chrome only draws the name in the avatar menu, not the toolbar).
+//   full    — additionally run each headed profile from its own Chrome.app
+//             clone whose CFBundleName is the profile name, so the Dock and
+//             Cmd-Tab read "cx(<profile>)". The clone is an APFS
+//             clonefile copy (~0.2s, ~0 bytes of real disk), but editing
+//             Info.plist voids Google's signature, so it is re-signed ad-hoc
+//             — which can prompt once for Chrome Safe Storage keychain access.
+//
+// Off by default: `full` trades a keychain prompt and a LaunchServices entry
+// per profile for the Dock label, and that is the user's call to make.
+
+const PROFILE_APPS_DIR = path.join(CHROMUX_HOME, 'apps');
+const PROFILE_IDENTITY_MODES = ['off', 'browser', 'full'];
+
+function profileIdentityMode(cfg = loadConfig()) {
+  const raw = String(process.env.CHROMUX_PROFILE_IDENTITY || cfg.profileIdentity || 'off').trim().toLowerCase();
+  return PROFILE_IDENTITY_MODES.includes(raw) ? raw : 'off';
+}
+
+/** Stable hue per profile name, so a profile keeps its color across rebuilds. */
+function profileIdentityColor(name) {
+  let hash = 2166136261;
+  for (let i = 0; i < name.length; i++) {
+    hash ^= name.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const h32 = hash >>> 0;
+  const hue = h32 % 360;
+  // Hue alone collides too easily (360 buckets, and a handful of profiles is
+  // already a birthday problem), so spend higher hash bits on saturation and
+  // lightness too. The ranges stay mid-tone so every generated color works as
+  // a Chrome frame in both light and dark mode.
+  const s = [0.42, 0.55, 0.68][(h32 >>> 9) % 3];
+  const l = [0.34, 0.42, 0.5][(h32 >>> 17) % 3];
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((hue / 60) % 2) - 1));
+  const m = l - c / 2;
+  const [r1, g1, b1] = hue < 60 ? [c, x, 0]
+    : hue < 120 ? [x, c, 0]
+    : hue < 180 ? [0, c, x]
+    : hue < 240 ? [0, x, c]
+    : hue < 300 ? [x, 0, c]
+    : [c, 0, x];
+  const to255 = v => Math.round((v + m) * 255);
+  const [r, g, b] = [to255(r1), to255(g1), to255(b1)];
+  // Chrome stores theme colors as a signed 32-bit ARGB integer.
+  return { r, g, b, argb: ((0xff << 24) | (r << 16) | (g << 8) | b) | 0 };
+}
+
+function readJsonFileOrNull(filePath) {
+  try { return JSON.parse(fs.readFileSync(filePath, 'utf8')); }
+  catch { return null; }
+}
+
+/**
+ * Chrome sub-profile directories inside one chromux user-data-dir. Usually just
+ * `Default`, but a user-data-dir the user has browsed in by hand can hold
+ * `Profile 1`, `Profile 2`, ... and the one they actually work in is often not
+ * `Default`, so every one of them has to be colored.
+ */
+function chromeSubProfileDirs(userDataDir, localState) {
+  const names = new Set(Object.keys(localState?.profile?.info_cache || {}));
+  try {
+    for (const entry of fs.readdirSync(userDataDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name === 'Default' || /^Profile \d+$/.test(entry.name)) names.add(entry.name);
+    }
+  } catch {}
+  if (!names.size) names.add('Default');
+  return [...names];
+}
+
+/**
+ * Name and color the profile from inside Chrome's own state. Must run while
+ * the browser is stopped — Chrome rewrites both files on exit.
+ *
+ * Applied once per (name, color): the marker lets a user re-theme a profile by
+ * hand afterwards without chromux stomping it on every launch.
+ */
+function applyProfileBrowserIdentity(profileName, userDataDir) {
+  // Just the profile name, not "chromux: <name>": Chrome truncates these labels
+  // hard in the profile picker and the avatar menu, and a prefix eats the width
+  // with the one word every profile shares. The "chromux" half of the identity
+  // is carried by the app name and icon instead.
+  const label = profileName;
+  const { argb } = profileIdentityColor(profileName);
+  const markerPath = path.join(userDataDir, '.chromux-identity');
+  // `owned` records the name chromux last wrote for each sub-profile, so a
+  // later run can update its own labels while still leaving alone any name the
+  // user chose themselves.
+  const previous = readJsonFileOrNull(markerPath) || {};
+  const owned = (previous.v === 3 && previous.owned && typeof previous.owned === 'object') ? previous.owned : {};
+  if (previous.v === 3 && previous.label === label && previous.color === argb) return { applied: false, label };
+
+  try {
+    fs.mkdirSync(userDataDir, { recursive: true });
+
+    const localStatePath = path.join(userDataDir, 'Local State');
+    const localState = readJsonFileOrNull(localStatePath) || {};
+    const subProfiles = chromeSubProfileDirs(userDataDir, localState);
+
+    // Local State drives the profile-menu name and the avatar tooltip. Only
+    // claim sub-profiles Chrome still considers unnamed: a user who named one
+    // themselves ("modakbul.space") means it, and chromux is not the authority
+    // on what it is called.
+    const profileState = (localState.profile ||= {});
+    const infoCache = (profileState.info_cache ||= {});
+    const nextOwned = {};
+    for (const sub of subProfiles) {
+      const entry = (infoCache[sub] ||= {});
+      const userNamed = entry.is_using_default_name === false && entry.name !== owned[sub];
+      if (userNamed) continue;
+      entry.name = subProfiles.length > 1 ? `${label} (${sub})` : label;
+      entry.shortcut_name = entry.name;
+      entry.is_using_default_name = false;
+      nextOwned[sub] = entry.name;
+    }
+    profileState.profiles_order ||= subProfiles;
+    profileState.last_used ||= subProfiles[0];
+    fs.writeFileSync(localStatePath, JSON.stringify(localState));
+
+    // Preferences drives the frame color — the part that stays visible. Every
+    // sub-profile gets it, so any window from this user-data-dir reads as the
+    // same chromux profile.
+    for (const sub of subProfiles) {
+      const prefsDir = path.join(userDataDir, sub);
+      const prefsPath = path.join(prefsDir, 'Preferences');
+      const prefs = readJsonFileOrNull(prefsPath) || {};
+      if (!prefs.profile?.name) (prefs.profile ||= {}).name = label;
+      const theme = ((prefs.browser ||= {}).theme ||= {});
+      theme.user_color2 = argb;
+      theme.is_grayscale = false;
+      // Chrome restores the frame from this serialized blob on the next start
+      // and would paint straight over user_color2. Dropping it makes the color
+      // stick on profiles that already had a theme.
+      delete theme.saved_local_theme;
+      // Marks the theme as "a color the user picked" rather than an installed
+      // theme extension, which is what makes user_color2 the active source.
+      ((prefs.extensions ||= {}).theme ||= {}).id = 'user_color_theme_id';
+      fs.mkdirSync(prefsDir, { recursive: true });
+      fs.writeFileSync(prefsPath, JSON.stringify(prefs));
+    }
+
+    fs.writeFileSync(markerPath, JSON.stringify({ v: 3, label, color: argb, owned: nextOwned }));
+    return { applied: true, label, subProfiles };
+  } catch (err) {
+    process.stderr.write(`chromux: could not apply browser identity for "${profileName}" (${err.message}).\n`);
+    return { applied: false, label, error: err.message };
+  }
+}
+
+/**
+ * Chrome's own icon, badged top-right with a `cx` disc in the profile's color.
+ * Chrome stays the recognizable subject — this is still Chrome — while the
+ * badge says which chromux profile it is, in the same hue as the window frame.
+ */
+function profileAppIconSvg(profileName, baseIconPngBase64) {
+  const { r, g, b } = profileIdentityColor(profileName);
+  const hex = (...parts) => `#${parts.map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('')}`;
+  const badge = hex(r, g, b);
+  const rim = hex(r * 0.72, g * 0.72, b * 0.72);
+  return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <image x="0" y="0" width="1024" height="1024" xlink:href="data:image/png;base64,${baseIconPngBase64}"/>
+  <circle cx="795" cy="245" r="165" fill="${badge}" stroke="#ffffff" stroke-width="28"/>
+  <circle cx="795" cy="245" r="151" fill="none" stroke="${rim}" stroke-opacity="0.45" stroke-width="4"/>
+  <text x="795" y="308" text-anchor="middle" font-family="'SF Mono', ui-monospace, Menlo, Helvetica, sans-serif" font-size="170" font-weight="700" fill="#ffffff">cx</text>
+</svg>
+`;
+}
+
+const APP_ICON_SIZES = [
+  [16, 'icon_16x16.png'], [32, 'icon_16x16@2x.png'],
+  [32, 'icon_32x32.png'], [64, 'icon_32x32@2x.png'],
+  [128, 'icon_128x128.png'], [256, 'icon_128x128@2x.png'],
+  [256, 'icon_256x256.png'], [512, 'icon_256x256@2x.png'],
+  [512, 'icon_512x512.png'], [1024, 'icon_512x512@2x.png'],
+];
+
+/**
+ * Replace the clone's app.icns with the profile-colored chromux mark. Best
+ * effort: a failure leaves Chrome's own icon in place, which is a cosmetic loss
+ * and never a reason to fail the launch.
+ */
+function writeProfileAppIcon(bundleDir, profileName) {
+  const icns = path.join(bundleDir, 'Contents', 'Resources', 'app.icns');
+  if (!fs.existsSync(icns)) return false;
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'chromux-icon-'));
+  try {
+    // The clone still carries Chrome's own icon at this point, so it is the
+    // base art to badge.
+    const basePng = path.join(work, 'base-1024.png');
+    const base = spawnSync('sips', ['-s', 'format', 'png', '-z', '1024', '1024', icns, '--out', basePng], { encoding: 'utf8' });
+    if (base.error || base.status !== 0 || !fs.existsSync(basePng)) {
+      throw new Error(`could not read Chrome's icon: ${(base.stderr || base.error?.message || '').trim().split('\n')[0]}`);
+    }
+
+    const svgPath = path.join(work, 'icon.svg');
+    fs.writeFileSync(svgPath, profileAppIconSvg(profileName, fs.readFileSync(basePng).toString('base64')));
+
+    // sips rasterizes SVG (embedded images, strokes and text included) in
+    // ~0.1s. apps/macos-status-bar/make-icon.sh drives headless Chrome for the
+    // same job, but that is a cold browser start — a minute of it — on a path
+    // the user is waiting behind.
+    const png = path.join(work, 'icon-1024.png');
+    const render = spawnSync('sips', ['-s', 'format', 'png', '-z', '1024', '1024', svgPath, '--out', png], { encoding: 'utf8' });
+    if (render.error || render.status !== 0 || !fs.existsSync(png)) {
+      throw new Error(`render failed: ${(render.stderr || render.error?.message || '').trim().split('\n')[0]}`);
+    }
+
+    const iconset = path.join(work, 'app.iconset');
+    fs.mkdirSync(iconset);
+    for (const [size, name] of APP_ICON_SIZES) {
+      const res = spawnSync('sips', ['-z', String(size), String(size), png, '--out', path.join(iconset, name)], { encoding: 'utf8' });
+      if (res.error || res.status !== 0) throw new Error(`sips ${size}px: ${(res.stderr || res.error?.message || '').trim()}`);
+    }
+    const built = spawnSync('iconutil', ['-c', 'icns', iconset, '-o', icns], { encoding: 'utf8' });
+    if (built.error || built.status !== 0) throw new Error(`iconutil: ${(built.stderr || built.error?.message || '').trim()}`);
+    return true;
+  } catch (err) {
+    process.stderr.write(`chromux: keeping Chrome's icon for "${profileName}" (${err.message}).\n`);
+    return false;
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+}
+
+/** `/Applications/Google Chrome.app` from `.../Google Chrome.app/Contents/MacOS/Google Chrome`. */
+function chromeAppBundleRoot(chromePath) {
+  const marker = `.app${path.sep}Contents${path.sep}MacOS${path.sep}`;
+  const idx = chromePath.indexOf(marker);
+  return idx < 0 ? null : chromePath.slice(0, idx + 4);
+}
+
+/**
+ * What the Dock, Cmd-Tab and Activity Monitor call this profile. `cx(...)` over
+ * `chromux ...` because the switcher truncates: the short brand plus the
+ * profile name both survive, where a long prefix would eat the identifying half.
+ */
+function profileAppLabel(name) {
+  return `cx(${name})`;
+}
+
+function profileAppBundlePath(name) {
+  return path.join(PROFILE_APPS_DIR, `${profileAppLabel(validateName(name))}.app`);
+}
+
+/**
+ * Kept beside the bundle, never inside it: anything unexpected under
+ * `Contents/` makes codesign complain about a stray subcomponent.
+ */
+function profileAppStampPath(name) {
+  return `${profileAppBundlePath(name)}.stamp`;
+}
+
+/** Rebuild the clone when the source Chrome.app changes (an update, a new path). */
+function profileAppSourceStamp(srcApp) {
+  const st = fs.statSync(path.join(srcApp, 'Contents', 'Info.plist'));
+  return JSON.stringify({ src: srcApp, mtimeMs: st.mtimeMs, size: st.size });
+}
+
+function removeProfileAppBundle(name) {
+  try { fs.rmSync(profileAppBundlePath(name), { recursive: true, force: true }); } catch {}
+  try { fs.rmSync(profileAppStampPath(name), { force: true }); } catch {}
+}
+
+/**
+ * Tell LaunchServices about the rebuilt bundle. Without this the Dock and
+ * Cmd-Tab keep serving the icon cached for this path, which reads as "the icon
+ * never changed".
+ */
+function registerProfileAppBundle(appPath) {
+  const lsregister = '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
+  if (!fs.existsSync(lsregister)) return;
+  spawnSync(lsregister, ['-f', appPath], { encoding: 'utf8', timeout: 30000 });
+}
+
+/**
+ * Returns the executable inside this profile's Chrome.app clone, or null when
+ * the clone cannot be built — callers fall back to the plain Chrome binary,
+ * because a missing Dock label is never worth failing a launch over.
+ */
+function ensureProfileAppBundle(profileName, chromePath) {
+  if (process.platform !== 'darwin') return null;
+  const srcApp = chromeAppBundleRoot(chromePath);
+  if (!srcApp) return null;
+
+  const label = profileAppLabel(profileName);
+  const appPath = profileAppBundlePath(profileName);
+  const exePath = path.join(appPath, 'Contents', 'MacOS', label);
+  const stampPath = profileAppStampPath(profileName);
+
+  let want;
+  try { want = profileAppSourceStamp(srcApp); }
+  catch { return null; }
+  let have = null;
+  try { have = fs.readFileSync(stampPath, 'utf8'); } catch {}
+  if (have === want && fs.existsSync(exePath)) return exePath;
+
+  const tmp = `${appPath}.tmp-${process.pid}`;
+  try {
+    fs.mkdirSync(PROFILE_APPS_DIR, { recursive: true });
+    fs.rmSync(tmp, { recursive: true, force: true });
+
+    // -c asks for APFS clonefile: a 1.4GB bundle copies in ~0.2s and shares
+    // every block until written. Fall back to a real copy off APFS.
+    let res = spawnSync('cp', ['-Rc', srcApp, tmp], { encoding: 'utf8' });
+    if (res.status !== 0) res = spawnSync('cp', ['-R', srcApp, tmp], { encoding: 'utf8' });
+    if (res.error || res.status !== 0) throw new Error((res.stderr || res.error?.message || 'cp failed').trim());
+
+    // The process name in the Dock, Cmd-Tab and Activity Monitor is the
+    // executable's file name, so it has to be renamed alongside the plist.
+    fs.renameSync(path.join(tmp, 'Contents', 'MacOS', path.basename(chromePath)), path.join(tmp, 'Contents', 'MacOS', label));
+
+    const plist = path.join(tmp, 'Contents', 'Info.plist');
+    const bundleId = `com.chromux.profile.${profileName.toLowerCase().replace(/[^a-z0-9.-]+/g, '-')}`;
+    for (const [key, value] of [
+      ['CFBundleName', label],
+      ['CFBundleDisplayName', label],
+      ['CFBundleExecutable', label],
+      // A distinct identifier is what stops LaunchServices from folding the
+      // clone back into the real Chrome's Dock tile.
+      ['CFBundleIdentifier', bundleId],
+    ]) {
+      const r = spawnSync('plutil', ['-replace', key, '-string', value, plist], { encoding: 'utf8' });
+      if (r.error || r.status !== 0) throw new Error(`plutil ${key}: ${(r.stderr || r.error?.message || '').trim()}`);
+    }
+    // Chrome ships an asset catalog, and CFBundleIconName wins over
+    // CFBundleIconFile on modern macOS — leave the key in and app.icns is
+    // simply ignored. Dropping it sends icon lookup back to app.icns, which is
+    // the one we can write without Xcode's actool.
+    spawnSync('plutil', ['-remove', 'CFBundleIconName', plist], { encoding: 'utf8' });
+
+    writeProfileAppIcon(tmp, profileName);
+
+    // Editing Info.plist and app.icns voids Google's signature, so re-sign
+    // ad-hoc. codesign refuses while copied extended attributes are present,
+    // hence xattr -cr.
+    spawnSync('xattr', ['-cr', tmp]);
+    const sign = spawnSync('codesign', ['--force', '--sign', '-', tmp], { encoding: 'utf8' });
+    if (sign.error || sign.status !== 0) throw new Error(`codesign: ${(sign.stderr || sign.error?.message || '').trim()}`);
+
+    fs.rmSync(appPath, { recursive: true, force: true });
+    fs.renameSync(tmp, appPath);
+    fs.writeFileSync(stampPath, want);
+    registerProfileAppBundle(appPath);
+    return exePath;
+  } catch (err) {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    process.stderr.write(`chromux: per-profile app bundle unavailable (${err.message}); launching plain Chrome.\n`);
+    return null;
+  }
+}
+
 function ffmpegInstallHint(platform = process.platform) {
   if (platform === 'darwin') return 'brew install ffmpeg';
   if (platform === 'win32') return 'winget install ffmpeg (or see https://ffmpeg.org/download.html)';
@@ -6700,6 +7066,21 @@ async function cmdLaunch(profileName, explicitPort, launchMode = 'headless', { a
   const userDataDir = profileDir(profileName);
   fs.mkdirSync(userDataDir, { recursive: true });
 
+  // Give the profile its own visible identity while the browser is stopped:
+  // Chrome rewrites Local State and Preferences on exit, so this is the only
+  // safe moment to touch them.
+  const identity = profileIdentityMode(cfg);
+  let launchBinary = chrome;
+  let appBundle = null;
+  if (identity !== 'off' && !isLiveProfile(profileName)) {
+    applyProfileBrowserIdentity(profileName, userDataDir);
+    // A headless Chrome has no Dock tile, so the bundle clone would be pure cost.
+    if (identity === 'full' && !headless) {
+      const exe = ensureProfileAppBundle(profileName, chrome);
+      if (exe) { launchBinary = exe; appBundle = path.dirname(path.dirname(path.dirname(exe))); }
+    }
+  }
+
   const chromeArgs = [
     `--remote-debugging-port=${port}`,
     `--user-data-dir=${userDataDir}`,
@@ -6724,7 +7105,7 @@ async function cmdLaunch(profileName, explicitPort, launchMode = 'headless', { a
   }
   chromeArgs.push(...extraChromeArgs());
 
-  const child = spawnChrome(chrome, chromeArgs);
+  const child = spawnChrome(launchBinary, chromeArgs);
   child.unref();
 
   // Wait for CDP to become reachable
@@ -6757,6 +7138,7 @@ async function cmdLaunch(profileName, explicitPort, launchMode = 'headless', { a
         headless,
         launchMode,
         mode: settings.mode,
+        ...(appBundle ? { appBundle: displayChromuxPath(appBundle) } : {}),
       }, null, 2));
       return;
     }
@@ -7034,8 +7416,41 @@ async function collectPruneCandidates({ days, includeLoggedIn }) {
 }
 
 async function cmdProfile(args) {
-  const usage = 'Usage: chromux profile [list | new <name> | prune [--days N] [--include-logged-in] [--yes]]';
+  const usage = 'Usage: chromux profile [list | new <name> | identity [off|browser|full] | prune [--days N] [--include-logged-in] [--yes]]';
   const sub = args[0] || 'list';
+
+  if (sub === 'identity') {
+    const cfg = loadConfig();
+    const requested = args[1];
+    if (requested) {
+      if (!PROFILE_IDENTITY_MODES.includes(requested)) {
+        console.error(`Invalid identity mode "${requested}". Use one of: ${PROFILE_IDENTITY_MODES.join(', ')}`);
+        process.exit(1);
+      }
+      cfg.profileIdentity = requested;
+      saveConfig(cfg);
+    }
+    const active = profileIdentityMode(cfg);
+    console.log(JSON.stringify({
+      profileIdentity: active,
+      configured: cfg.profileIdentity || null,
+      envOverride: process.env.CHROMUX_PROFILE_IDENTITY || null,
+      modes: {
+        off: 'every profile launches as plain "Google Chrome"',
+        browser: 'name and frame color written into each profile, visible inside Chrome',
+        full: 'browser, plus a per-profile Chrome.app clone so the Dock and Cmd-Tab show "cx(<profile>)" (macOS, headed only)',
+      },
+      appsDir: displayChromuxPath(PROFILE_APPS_DIR),
+      caveats: active === 'full'
+        ? [
+          'The clone is re-signed ad-hoc, so Chrome may prompt once for Chrome Safe Storage keychain access.',
+          'Each clone registers with LaunchServices, so profiles show up in Spotlight and Launchpad.',
+        ]
+        : [],
+      next: 'applies on next browser start: chromux kill <profile> && chromux launch <profile> --headed',
+    }, null, 2));
+    return;
+  }
 
   if (sub === 'list') {
     const lastActivity = profileLastActivityMap();
@@ -9820,6 +10235,7 @@ async function deleteProfile(profileName) {
   const name = requireHttpName(profileName, 'profile');
   const killResult = await performProfileAction(name, 'kill');
   fs.rmSync(profileDir(name), { recursive: true, force: true });
+  removeProfileAppBundle(name);
   for (const filePath of [
     sockPath(name),
     profileStopPath(name),
@@ -10251,6 +10667,7 @@ Lifecycle:
   chromux profile list               List known profiles with last use and disk usage
   chromux profile new <name>         Create a new profile (needs the user's go-ahead)
   chromux profile prune              Show idle profiles safe to delete (add --yes to delete)
+  chromux profile identity [mode]    Show or set per-profile naming: off | browser | full
   chromux stop                       Stop daemon (keeps Chrome)
   chromux close <session>            Close tab (detach only for external CDP attachments)
   chromux list                       List active sessions

@@ -400,6 +400,44 @@ anything running, `default`, `live`, and profiles holding cookie data (use
 `--include-logged-in` to override). It also surfaces directories with names
 chromux no longer accepts, which are otherwise invisible to every command.
 
+### Telling profiles apart on screen
+
+Every profile runs the same Chrome binary out of the same `.app`, so by default
+macOS labels them all "Google Chrome" in the Dock and Cmd-Tab, and Chrome paints
+every window identically. `chromux profile identity` opts into per-profile
+naming:
+
+```bash
+chromux profile identity            # show the current mode
+chromux profile identity browser    # name + frame color inside Chrome
+chromux profile identity full       # ...plus a per-profile Dock name (macOS)
+```
+
+| Mode | Effect |
+| --- | --- |
+| `off` (default) | Every profile launches as plain "Google Chrome" |
+| `browser` | Writes the profile name and a name-derived frame color into the user-data-dir. The color is the always-visible signal; Chrome only draws the name in the avatar menu and its tooltip |
+| `full` | Everything in `browser`, plus each headed profile launches from its own `Chrome.app` clone whose `CFBundleName` is the profile name, so the Dock, Cmd-Tab and Activity Monitor read `cx(<profile>)`. The clone's icon is Chrome's own, badged top-right with a `cx` disc in that profile's color, so it still reads as Chrome while the badge matches the window frame |
+
+The color is applied to every Chrome sub-profile inside the user-data-dir
+(`Default`, `Profile 1`, ...), so any window from that profile reads the same,
+and the profile picker labels them with the chromux profile name. Sub-profiles
+the user named themselves keep their names: chromux claims only ones Chrome
+still considers unnamed, plus the ones it named on an earlier run. How strong
+the tint looks is Chrome's call — a profile in dark mode gets a more muted frame
+than one in light mode.
+
+The `full` clone lives in `~/.chromux/apps/` and is created with APFS
+`clonefile` (about 0.2s, sharing every block with the real Chrome until
+written), refreshed when Chrome updates, and deleted with the profile. Two
+costs come with it: editing `Info.plist` voids Google's signature, so the clone
+is re-signed ad-hoc and Chrome may prompt once for Chrome Safe Storage keychain
+access; and each clone is registered with LaunchServices — which is also what
+makes the new icon take effect instead of the one cached for that path — so
+profiles appear in Spotlight and Launchpad. Headless profiles have no Dock tile, so they skip the
+clone entirely. `CHROMUX_PROFILE_IDENTITY` overrides the configured mode for one
+run; the `live` profile is never touched.
+
 ### Resource lifetime
 
 Browsers used to outlive the work that started them. `open` auto-launches
