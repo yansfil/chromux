@@ -431,8 +431,11 @@ The `full` clone lives in `~/.chromux/apps/` and is created with APFS
 `clonefile` (about 0.2s, sharing every block with the real Chrome until
 written), refreshed when Chrome updates, and deleted with the profile. Two
 costs come with it: editing `Info.plist` voids Google's signature, so the clone
-is re-signed ad-hoc and Chrome may prompt once for Chrome Safe Storage keychain
-access; and each clone is registered with LaunchServices — which is also what
+is re-signed with a self-signed `chromux Code Signing` identity that chromux
+creates in the login keychain on first use, and Chrome asks once per profile
+for Chrome Safe Storage keychain access — grant it and the answer holds across
+Chrome updates, because the signature pins the certificate rather than the
+bundle's hash; and each clone is registered with LaunchServices — which is also what
 makes the new icon take effect instead of the one cached for that path — so
 profiles appear in Spotlight and Launchpad. Headless profiles have no Dock tile, so they skip the
 clone entirely. `CHROMUX_PROFILE_IDENTITY` overrides the configured mode for one

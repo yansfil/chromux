@@ -1026,10 +1026,11 @@ function findFfmpeg(cfg = {}, platform = process.platform, env = process.env) {
 //             clone whose CFBundleName is the profile name, so the Dock and
 //             Cmd-Tab read "cx(<profile>)". The clone is an APFS
 //             clonefile copy (~0.2s, ~0 bytes of real disk), but editing
-//             Info.plist voids Google's signature, so it is re-signed ad-hoc
-//             — which can prompt once for Chrome Safe Storage keychain access.
+//             Info.plist voids Google's signature, so it is re-signed with a
+//             per-machine chromux identity — which prompts once per profile
+//             for Chrome Safe Storage keychain access, then never again.
 //
-// Off by default: `full` trades a keychain prompt and a LaunchServices entry
+// Off by default: `full` trades one keychain prompt and a LaunchServices entry
 // per profile for the Dock label, and that is the user's call to make.
 
 const PROFILE_APPS_DIR = path.join(CHROMUX_HOME, 'apps');
@@ -1297,6 +1298,83 @@ function registerProfileAppBundle(appPath) {
   spawnSync(lsregister, ['-f', appPath], { encoding: 'utf8', timeout: 30000 });
 }
 
+const PROFILE_SIGNING_CERT_CN = 'chromux Code Signing';
+
+/**
+ * SHA-1 of the self-signed certificate the profile bundles are signed with.
+ *
+ * The clones were signed ad-hoc once (`codesign --sign -`), whose designated
+ * requirement is a bare cdhash. Chrome's keychain item, "Chrome Safe Storage",
+ * stores that requirement when the user grants a bundle access, so every
+ * rebuild — every Chrome update — produced a new cdhash, silently voided the
+ * grant, and prompted again. Signing with a certificate instead makes the
+ * requirement `identifier "com.chromux.profile.<name>" and certificate leaf
+ * H"..."`, which survives rebuilds: one grant per profile, once, for good.
+ *
+ * The certificate is self-signed and deliberately left untrusted — codesign
+ * signs with an untrusted identity fine, and the keychain matches on the leaf
+ * either way, so this never has to touch trust settings or ask for admin.
+ *
+ * Throws when the identity cannot be found or minted; ensureProfileAppBundle
+ * catches it and falls back to plain Chrome, same as any other bundle failure.
+ */
+function profileSigningIdentity() {
+  const found = spawnSync('security', ['find-identity'], { encoding: 'utf8' });
+  // "  1) <sha1> "<label>" (...)" — the label is a substring match in every
+  // other `security` flag, so match it exactly here and sign by hash.
+  const hashes = [...String(found.stdout || '').matchAll(/^\s*\d+\)\s+([0-9A-F]{40})\s+"([^"]*)"/gm)]
+    .filter(([, , label]) => label === PROFILE_SIGNING_CERT_CN)
+    .map(([, hash]) => hash);
+  if (hashes.length > 1) {
+    throw new Error(`keychain holds ${hashes.length} "${PROFILE_SIGNING_CERT_CN}" identities; `
+      + `signing with either would reset the Chrome Safe Storage grants. Delete all but one with `
+      + `\`security delete-identity -Z <sha1>\` (${hashes.join(', ')})`);
+  }
+  if (hashes.length === 1) return hashes[0];
+  return createProfileSigningIdentity();
+}
+
+/** Mint the signing certificate. Runs once per machine; every later launch reuses it. */
+function createProfileSigningIdentity() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chromux-signing-'));
+  // The PKCS#12 exists for the length of one import inside a 0700 temp dir, so
+  // its passphrase guards nothing and is fixed rather than generated.
+  const p12Pass = 'chromux';
+  const run = (what, cmd, args) => {
+    const r = spawnSync(cmd, args, { encoding: 'utf8' });
+    if (r.error || r.status !== 0) throw new Error(`${what}: ${(r.stderr || r.error?.message || '').trim()}`);
+    return r;
+  };
+  try {
+    const cnf = path.join(dir, 'cert.cnf');
+    fs.writeFileSync(cnf, [
+      '[req]', 'distinguished_name=dn', 'prompt=no', 'x509_extensions=v3',
+      '[dn]', `CN=${PROFILE_SIGNING_CERT_CN}`,
+      '[v3]', 'basicConstraints=critical,CA:false', 'keyUsage=critical,digitalSignature',
+      'extendedKeyUsage=critical,codeSigning', '',
+    ].join('\n'));
+    // /usr/bin/openssl explicitly: macOS ships LibreSSL, whose PKCS#12 defaults
+    // `security import` accepts. An OpenSSL 3 earlier on PATH writes a MAC the
+    // import rejects.
+    run('openssl req', '/usr/bin/openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+      '-days', '7300', '-config', cnf, '-keyout', path.join(dir, 'key.pem'), '-out', path.join(dir, 'cert.pem')]);
+    run('openssl pkcs12', '/usr/bin/openssl', ['pkcs12', '-export', '-name', PROFILE_SIGNING_CERT_CN,
+      '-inkey', path.join(dir, 'key.pem'), '-in', path.join(dir, 'cert.pem'),
+      '-out', path.join(dir, 'id.p12'), '-passout', `pass:${p12Pass}`]);
+    // -A: any tool may use the private key. Without it codesign trips the
+    // keychain prompt this whole change exists to remove.
+    run('security import', 'security', ['import', path.join(dir, 'id.p12'), '-P', p12Pass, '-A']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  const found = spawnSync('security', ['find-identity'], { encoding: 'utf8' });
+  const hash = [...String(found.stdout || '').matchAll(/^\s*\d+\)\s+([0-9A-F]{40})\s+"([^"]*)"/gm)]
+    .filter(([, , label]) => label === PROFILE_SIGNING_CERT_CN).map(([, h]) => h)[0];
+  if (!hash) throw new Error(`"${PROFILE_SIGNING_CERT_CN}" imported but is not a usable identity`);
+  process.stderr.write(`chromux: created the "${PROFILE_SIGNING_CERT_CN}" keychain identity for per-profile app bundles.\n`);
+  return hash;
+}
+
 /**
  * Returns the executable inside this profile's Chrome.app clone, or null when
  * the clone cannot be built — callers fall back to the plain Chrome binary,
@@ -1355,11 +1433,12 @@ function ensureProfileAppBundle(profileName, chromePath) {
 
     writeProfileAppIcon(tmp, profileName);
 
-    // Editing Info.plist and app.icns voids Google's signature, so re-sign
-    // ad-hoc. codesign refuses while copied extended attributes are present,
-    // hence xattr -cr.
+    // Editing Info.plist and app.icns voids Google's signature, so re-sign with
+    // this machine's chromux identity — see profileSigningIdentity() for why it
+    // is not ad-hoc. codesign refuses while copied extended attributes are
+    // present, hence xattr -cr.
     spawnSync('xattr', ['-cr', tmp]);
-    const sign = spawnSync('codesign', ['--force', '--sign', '-', tmp], { encoding: 'utf8' });
+    const sign = spawnSync('codesign', ['--force', '--sign', profileSigningIdentity(), tmp], { encoding: 'utf8' });
     if (sign.error || sign.status !== 0) throw new Error(`codesign: ${(sign.stderr || sign.error?.message || '').trim()}`);
 
     fs.rmSync(appPath, { recursive: true, force: true });
@@ -7443,7 +7522,7 @@ async function cmdProfile(args) {
       appsDir: displayChromuxPath(PROFILE_APPS_DIR),
       caveats: active === 'full'
         ? [
-          'The clone is re-signed ad-hoc, so Chrome may prompt once for Chrome Safe Storage keychain access.',
+          'The clone is re-signed, so Chrome asks once per profile for Chrome Safe Storage keychain access; grant it and the answer sticks across Chrome updates.',
           'Each clone registers with LaunchServices, so profiles show up in Spotlight and Launchpad.',
         ]
         : [],
