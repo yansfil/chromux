@@ -1305,4 +1305,4 @@ The `cx` menu also refreshes and shows currently active profiles when it opens.
 
 ## License
 
-MIT
+MIT - see [LICENSE](LICENSE).
